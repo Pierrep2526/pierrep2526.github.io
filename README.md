@@ -1,71 +1,36 @@
-# stash-qbt
+# stash-plugins
 
-A Stash plugin that matches your scenes to the torrents in qBittorrent and adds the following to each scene:
+Plugins for [Stash](https://github.com/stashapp/stash), published as a plugin source that Stash can install from and update.
 
-- **Tags**: the tracker domain (e.g. `example.org`), the qBittorrent category, and each qBittorrent tag
-- **URLs**: the torrent's comment, when it is an http(s) URL (usually the tracker's details page)
-
-It only ever *adds* tags and URLs. Existing data is never removed, and running it again changes nothing.
+| Plugin | What it does |
+|---|---|
+| [stash-qbt](plugins/stash_qbt/) | Tags scenes with tracker, category and tags from qBittorrent, and adds the torrent's comment URL |
 
 ## Install
 
-1. Copy or symlink this folder into Stash's plugins directory:
-   - bare metal: `~/.stash/plugins/stash-qbt/`
-   - Docker: the plugins dir under your mounted config, e.g. `/root/.stash/plugins/stash-qbt/`
-2. In Stash, go to **Settings → Plugins → Reload plugins**.
-3. Configure **stash-qbt**:
+1. In Stash, go to **Settings → Plugins → Available Plugins → Add Source**.
+2. Fill in:
+   - **Name**: anything, e.g. `stash-plugins`
+   - **Source URL**: `https://doneisenhower.github.io/stash-plugins/index.yml`
+   - **Local path**: a folder name under your plugins directory, e.g. `stash-plugins`
+3. Expand the new source, tick the plugins you want, and click **Install**.
 
-| Setting | Example | Notes |
-|---|---|---|
-| qBittorrent Web UI URL | `http://qbittorrent:8080` | Must be reachable *from Stash* (container name in Docker) |
-| Username / password | | Leave empty if qBittorrent whitelists Stash's IP |
-| Path map | `/downloads -> /data/torrents` | See [Path map](#path-map) |
-| Tag prefix | `qbt:` | Optional |
-| Group under parent tags | on | New tags go under `Tracker` / `qBittorrent Category` / `qBittorrent Tag` |
-| Disable … | | Turn off individual tag kinds, URLs, or filename+size fallback matching |
+Updates appear in **Settings → Plugins → Installed Plugins**, with **Check for updates**.
 
-Requirements: `python3` must be on the PATH (the official Stash image includes it). No pip packages are needed.
+The same URL without `index.yml` (https://doneisenhower.github.io/stash-plugins/) is a page listing the plugins.
 
-## Path map
+## Adding a plugin
 
-If qBittorrent and Stash run in different containers, the same file has a different path in each. The path map tells the plugin how to translate qBittorrent's paths into Stash's:
+1. Create `plugins/<plugin_id>/<plugin_id>.yml`, plus whatever files the plugin needs. Stash uses the manifest's file name as the plugin ID, so that file name must be unique across the repo.
+2. Put tests in `plugins/<plugin_id>/tests/`. CI runs them on every Python version it covers. Tests are left out of the package Stash installs.
+3. Optional manifest comments, following the CommunityScripts conventions:
+   - `#pkgignore` leaves the plugin out of the published source.
+   - `# requires: other_id` installs another plugin from this source first.
 
-```
-/downloads -> /data/torrents
-```
+Every push to `main` rebuilds and publishes the source to GitHub Pages. A plugin's version is the manifest's `version:` plus the last commit that changed its folder, so any change there shows up in Stash as an update.
 
-Put qBittorrent's folder on the left and the same folder as Stash sees it on the right. Look at a torrent's *Save path* in qBittorrent and the same file's path in Stash's file info to find the two.
-
-- Several folders: separate them with commas, semicolons or new lines, e.g. `/downloads -> /data/torrents, /mnt/seed -> /media/seed`.
-- `->`, `=>`, `→` and `=` all work as the arrow. Spaces, quotes and trailing slashes are ignored.
-- When folders are nested, the longest match wins, so `/downloads/tv -> /tv` takes priority over `/downloads -> /data`.
-- Leave it empty if both programs see the same paths.
-
-Each sync logs the map it is using. If a dry run reports lots of unmatched scenes, check that map first.
-
-## Usage
-
-- **Settings → Tasks → Plugin Tasks → Sync all scenes (dry run)**: logs what would change, without writing anything. Check **Settings → Logs** (set the level to Debug to see unmatched files).
-- **Sync all scenes**: applies the changes to the whole library.
-- **Clear torrent cache**: makes the plugin forget the cached file lists, trackers and comments.
-- **Hook**: newly scanned scenes are tagged automatically (`Scene.Create.Post`).
-
-## How matching works
-
-1. Each torrent's files are listed as `save_path/<file>`, then the path map is applied. Any scene file whose path matches exactly is linked to that torrent.
-2. **Fallback**: if no path matches, a scene file with the same file name *and* byte size as a file in exactly one torrent is linked to that torrent. This handles files you have moved since downloading. You can disable it if you prefer.
-
-Torrents must still be loaded in qBittorrent. Torrents you have removed from the client cannot be matched.
-
-## Cache
-
-`torrent_cache.json`, in the plugin folder, stores each torrent's file list, tracker *domain* and comment, keyed by infohash. Tracker URLs with passkeys are never stored. With the cache, only new torrents cost extra API calls, so later runs and the scan hook stay fast. The category and tags are always read live.
-
-## Tests
+To build it locally:
 
 ```
-python3 -m unittest discover tests
-mypy --strict stash_qbt.py tests/
+python3 scripts/build_index.py _site
 ```
-
-The plugin needs Python 3.8 or newer at runtime.
