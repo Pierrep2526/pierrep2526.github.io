@@ -260,6 +260,8 @@ class TorrentIndex:
 
     def __init__(self, torrents: List[Torrent], cache: Cache, pairs: PathPairs) -> None:
         self.by_path: Dict[str, str] = {}
+        # Stash-side path -> (torrent hash, file index within the torrent)
+        self.locations: Dict[str, Tuple[str, int]] = {}
         self.by_name_size: Dict[Tuple[str, int], Set[str]] = {}
         for t in torrents:
             h = t["hash"]
@@ -267,11 +269,16 @@ class TorrentIndex:
             if not entry:
                 continue
             save = norm_path(t.get("save_path") or "")
-            for name, size in entry.get("files", []):
+            for file_index, (name, size) in enumerate(entry.get("files", [])):
                 full = remap_path(save + "/" + name, pairs)
                 self.by_path[full] = h
+                self.locations[full] = (h, file_index)
                 key = (posixpath.basename(full), int(size))
                 self.by_name_size.setdefault(key, set()).add(h)
+
+    def locate(self, path: str) -> Optional[Tuple[str, int]]:
+        """Exact-path lookup returning (torrent hash, file index); no filename+size fallback."""
+        return self.locations.get(norm_path(path))
 
     def match(
         self, path: str, size: Optional[int], allow_fallback: bool = True
@@ -359,6 +366,20 @@ class QbtClient:
     def properties(self, h: str) -> Dict[str, Any]:
         result: Dict[str, Any] = self._json("/api/v2/torrents/properties", {"hash": h})
         return result
+
+    def delete_torrents(self, hashes: List[str], delete_files: bool) -> None:
+        """Remove torrents from qBittorrent, optionally deleting their data."""
+        self._request(
+            "/api/v2/torrents/delete",
+            data={"hashes": "|".join(hashes), "deleteFiles": "true" if delete_files else "false"},
+        )
+
+    def set_file_priority(self, h: str, file_ids: List[int], priority: int) -> None:
+        """Set file priority by index; 0 means 'do not download'."""
+        self._request(
+            "/api/v2/torrents/filePrio",
+            data={"hash": h, "id": "|".join(str(i) for i in file_ids), "priority": str(priority)},
+        )
 
 
 # --------------------------------------------------------------------------- cache
@@ -455,10 +476,10 @@ class StashClient:
         data: Dict[str, Any] = out["data"]
         return data
 
-    def plugin_settings(self) -> Settings:
+    def plugin_settings(self, plugin_ids: Tuple[str, ...] = PLUGIN_IDS) -> Settings:
         data = self.gql("query { configuration { plugins } }")
         plugins: Dict[str, Settings] = data["configuration"].get("plugins") or {}
-        for pid in PLUGIN_IDS:
+        for pid in plugin_ids:
             if pid in plugins:
                 return plugins[pid] or {}
         return {}
@@ -532,6 +553,35 @@ class TagResolver:
 
 # --------------------------------------------------------------------------- core
 
+class TorrentLibrary:
+    """qBittorrent's torrents, their cached details, and the path index built from them.
+
+    Also used by other plugins in this repo (e.g. media_health) to find the torrent
+    behind a Stash file.
+    """
+
+    def __init__(self, qbt: QbtClient, torrents: List[Torrent], cache: Cache, index: TorrentIndex) -> None:
+        self.qbt = qbt
+        self.torrents: Dict[str, Torrent] = {t["hash"]: t for t in torrents}
+        self.cache = cache
+        self.index = index
+
+    @classmethod
+    def load(cls, settings: Settings, plugin_dir: str, show_progress: bool = False) -> "TorrentLibrary":
+        """Connect to qBittorrent and refresh the torrent cache in plugin_dir."""
+        qbt = QbtClient(settings.get("qbtUrl"), settings.get("qbtUsername"), settings.get("qbtPassword"))
+        pairs = parse_path_map(settings.get("pathMap"))
+        if pairs:
+            log_info("path map: " + ", ".join(f"{s} -> {d}" for s, d in pairs))
+        torrents = qbt.torrents()
+        cache_path = os.path.join(plugin_dir, CACHE_NAME)
+        cache = load_cache(cache_path)
+        refresh_cache(qbt, torrents, cache, cache_path, show_progress)
+        index = TorrentIndex(torrents, cache, pairs)
+        log_info(f"indexed {len(index.by_path)} files from {len(torrents)} torrents")
+        return cls(qbt, torrents, cache, index)
+
+
 class Syncer:
     torrents: Dict[str, Torrent]
     cache: Cache
@@ -544,24 +594,12 @@ class Syncer:
         self.pairs = parse_path_map(settings.get("pathMap"))
         self.allow_fallback = not settings.get("disableFallbackMatch")
         self.tags = TagResolver(stash, bool(settings.get("createParentTags")), dry_run)
-        self.cache_path = os.path.join(plugin_dir, CACHE_NAME)
+        self.plugin_dir = plugin_dir
         self.stats: Stats = {"scenes": 0, "matched_path": 0, "matched_fallback": 0, "updated": 0, "unmatched": 0}
 
     def load_torrents(self, show_progress: bool) -> None:
-        qbt = QbtClient(
-            self.settings.get("qbtUrl"),
-            self.settings.get("qbtUsername"),
-            self.settings.get("qbtPassword"),
-        )
-        if self.pairs:
-            log_info("path map: " + ", ".join(f"{s} -> {d}" for s, d in self.pairs))
-        torrents = qbt.torrents()
-        self.torrents = {t["hash"]: t for t in torrents}
-        cache = load_cache(self.cache_path)
-        refresh_cache(qbt, torrents, cache, self.cache_path, show_progress)
-        self.cache = cache
-        self.index = TorrentIndex(torrents, cache, self.pairs)
-        log_info(f"indexed {len(self.index.by_path)} files from {len(torrents)} torrents")
+        lib = TorrentLibrary.load(self.settings, self.plugin_dir, show_progress)
+        self.torrents, self.cache, self.index = lib.torrents, lib.cache, lib.index
 
     def process_scene(self, scene: Scene) -> None:
         self.stats["scenes"] += 1

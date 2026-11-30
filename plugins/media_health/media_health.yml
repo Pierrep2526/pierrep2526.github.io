@@ -1,0 +1,48 @@
+name: media-health
+# requires: stash_qbt
+description: Find corrupt video files, tag them for review, and delete them along with their qBittorrent data.
+version: 0.1.0
+exec:
+  - python3
+  - "{pluginDir}/media_health.py"
+interface: raw
+
+settings:
+  corruptTag:
+    displayName: Corrupt tag
+    description: "Tag given to scenes with a corrupt file (default: Corrupt). Delete tasks act on scenes with this tag."
+    type: STRING
+  disableReasonTags:
+    displayName: Disable reason tags
+    description: "Don't add child tags such as 'Corrupt: truncated' saying what is wrong"
+    type: BOOLEAN
+  workers:
+    displayName: Parallel checks
+    description: "How many files to check at once (default: 2). Raise it on fast disks and CPUs."
+    type: NUMBER
+  maxDeletes:
+    displayName: Max deletes per run
+    description: "Safety limit: the delete task refuses to run when more scenes than this are tagged (default: 100)"
+    type: NUMBER
+  disableTorrentCleanup:
+    displayName: Disable qBittorrent cleanup
+    description: Only delete in Stash; leave torrents in qBittorrent untouched
+    type: BOOLEAN
+
+tasks:
+  - name: Check new and changed files
+    description: Check files not checked before (or changed since) and tag corrupt scenes
+    defaultArgs:
+      mode: check
+  - name: Recheck all files
+    description: Check every file again, ignoring earlier results
+    defaultArgs:
+      mode: recheck
+  - name: Delete corrupt scenes (dry run)
+    description: Log what the delete task would do in Stash and qBittorrent, without changing anything
+    defaultArgs:
+      mode: deletedry
+  - name: Delete corrupt scenes
+    description: Delete every scene with the corrupt tag, its files, and its torrent data. Cannot be undone.
+    defaultArgs:
+      mode: delete

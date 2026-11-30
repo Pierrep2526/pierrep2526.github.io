@@ -5,6 +5,7 @@ Plugins for [Stash](https://github.com/stashapp/stash), published as a plugin so
 | Plugin | What it does |
 |---|---|
 | [stash-qbt](plugins/stash_qbt/) | Tags scenes with tracker, category and tags from qBittorrent, and adds the torrent's comment URL |
+| [media-health](plugins/media_health/) | Finds corrupt video files, tags them for review, and deletes them along with their qBittorrent data |
 
 ## Install
 
