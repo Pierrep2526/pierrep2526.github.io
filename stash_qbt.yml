@@ -19,8 +19,8 @@ settings:
     displayName: qBittorrent password
     type: STRING
   pathMap:
-    displayName: Path map (qBittorrent => Stash)
-    description: "Semicolon-separated prefix pairs, e.g. /downloads=>/data/torrents;/mnt/seed=>/media/seed"
+    displayName: Path map (qBittorrent -> Stash)
+    description: "Where qBittorrent's folders appear in Stash, e.g. /downloads -> /data/torrents, /mnt/seed -> /media/seed. Leave empty if both see the same paths."
     type: STRING
   tagPrefix:
     displayName: Tag prefix

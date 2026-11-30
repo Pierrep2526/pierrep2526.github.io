@@ -15,9 +15,33 @@ class PathMapTests(unittest.TestCase):
         pairs = sq.parse_path_map(" /downloads=>/data ; /downloads/tv=>/tv/ ;")
         self.assertEqual(pairs, [("/downloads/tv", "/tv"), ("/downloads", "/data")])
 
-    def test_parse_invalid(self) -> None:
-        with self.assertRaises(ValueError):
-            sq.parse_path_map("/downloads:/data")
+    def test_parse_friendly_forms(self) -> None:
+        expected = [("/downloads", "/data/torrents"), ("/mnt/seed", "/media/seed")]
+        for spec in (
+            "/downloads -> /data/torrents, /mnt/seed -> /media/seed",
+            "/downloads/ => /data/torrents/\n/mnt/seed => /media/seed\n",
+            "/downloads = /data/torrents; /mnt/seed → /media/seed",
+            "'/downloads' -> \"/data/torrents\" ,, /mnt/seed->/media/seed",
+        ):
+            with self.subTest(spec=spec):
+                self.assertEqual(sorted(sq.parse_path_map(spec)), expected)
+
+    def test_parse_empty(self) -> None:
+        self.assertEqual(sq.parse_path_map(None), [])
+        self.assertEqual(sq.parse_path_map("  , ;\n"), [])
+
+    def test_parse_duplicate_same_target_ok(self) -> None:
+        self.assertEqual(sq.parse_path_map("/a -> /b, /a/ -> /b/"), [("/a", "/b")])
+
+    def test_parse_invalid_shows_example(self) -> None:
+        for spec in ("/downloads:/data", "/downloads ->", "-> /data"):
+            with self.subTest(spec=spec), self.assertRaises(ValueError) as cm:
+                sq.parse_path_map(spec)
+            self.assertIn(sq.PATH_MAP_EXAMPLE, str(cm.exception))
+
+    def test_parse_conflicting_duplicate(self) -> None:
+        with self.assertRaisesRegex(ValueError, "twice"):
+            sq.parse_path_map("/a -> /b, /a -> /c")
 
     def test_remap(self) -> None:
         pairs = sq.parse_path_map("/downloads=>/data;/downloads/tv=>/tv")

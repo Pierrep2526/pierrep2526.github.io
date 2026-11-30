@@ -19,12 +19,29 @@ It only ever *adds* tags and URLs. Existing data is never removed, and running i
 |---|---|---|
 | qBittorrent Web UI URL | `http://qbittorrent:8080` | Must be reachable *from Stash* (container name in Docker) |
 | Username / password | | Leave empty if qBittorrent whitelists Stash's IP |
-| Path map | `/downloads=>/data/torrents` | `qbtPrefix=>stashPrefix`, `;`-separated, longest prefix wins |
+| Path map | `/downloads -> /data/torrents` | See [Path map](#path-map) |
 | Tag prefix | `qbt:` | Optional |
 | Group under parent tags | on | New tags go under `Tracker` / `qBittorrent Category` / `qBittorrent Tag` |
 | Disable … | | Turn off individual tag kinds, URLs, or filename+size fallback matching |
 
 Requirements: `python3` must be on the PATH (the official Stash image includes it). No pip packages are needed.
+
+## Path map
+
+If qBittorrent and Stash run in different containers, the same file has a different path in each. The path map tells the plugin how to translate qBittorrent's paths into Stash's:
+
+```
+/downloads -> /data/torrents
+```
+
+Put qBittorrent's folder on the left and the same folder as Stash sees it on the right. Look at a torrent's *Save path* in qBittorrent and the same file's path in Stash's file info to find the two.
+
+- Several folders: separate them with commas, semicolons or new lines, e.g. `/downloads -> /data/torrents, /mnt/seed -> /media/seed`.
+- `->`, `=>`, `→` and `=` all work as the arrow. Spaces, quotes and trailing slashes are ignored.
+- When folders are nested, the longest match wins, so `/downloads/tv -> /tv` takes priority over `/downloads -> /data`.
+- Leave it empty if both programs see the same paths.
+
+Each sync logs the map it is using. If a dry run reports lots of unmatched scenes, check that map first.
 
 ## Usage
 

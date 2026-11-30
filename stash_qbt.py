@@ -125,20 +125,48 @@ def norm_path(path: Optional[str]) -> str:
     return posixpath.normpath(path.replace("\\", "/"))
 
 
+PATH_MAP_EXAMPLE = "/downloads -> /data/torrents, /mnt/seed -> /media/seed"
+# Checked in order, so '=>' wins over the bare '=' it contains.
+PATH_MAP_ARROWS: Tuple[str, ...] = ("->", "=>", "→", "=")
+
+
+def _strip_quotes(s: str) -> str:
+    s = s.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
+        s = s[1:-1].strip()
+    return s
+
+
 def parse_path_map(spec: Optional[str]) -> PathPairs:
-    """'/a=>/b;/c=>/d' -> [('/a', '/b'), ('/c', '/d')], longest source prefix first."""
+    """Parse 'qbt -> stash' pairs, longest qBittorrent prefix first.
+
+    Pairs are separated by commas, semicolons or new lines; each pair uses
+    '->', '=>', '→' or '='. Whitespace and quotes around paths are ignored:
+    '/downloads -> /data, /mnt/seed => /media/seed'
+    """
     pairs: PathPairs = []
-    for chunk in (spec or "").split(";"):
+    seen: Dict[str, str] = {}
+    for chunk in re.split(r"[,;\n]", spec or ""):
         chunk = chunk.strip()
         if not chunk:
             continue
-        if "=>" not in chunk:
-            raise ValueError(f"invalid pathMap entry (missing '=>'): {chunk!r}")
-        src, dst = chunk.split("=>", 1)
-        src, dst = norm_path(src.strip()), norm_path(dst.strip())
+        arrow = next((a for a in PATH_MAP_ARROWS if a in chunk), None)
+        if arrow is None:
+            raise ValueError(
+                f"path map entry {chunk!r} needs an arrow between the qBittorrent path "
+                f"and the Stash path, e.g. {PATH_MAP_EXAMPLE!r}"
+            )
+        src_raw, dst_raw = chunk.split(arrow, 1)
+        src, dst = norm_path(_strip_quotes(src_raw)), norm_path(_strip_quotes(dst_raw))
         if not src or not dst:
-            raise ValueError(f"invalid pathMap entry: {chunk!r}")
-        pairs.append((src, dst))
+            raise ValueError(
+                f"path map entry {chunk!r} is missing a path on one side, e.g. {PATH_MAP_EXAMPLE!r}"
+            )
+        if src in seen and seen[src] != dst:
+            raise ValueError(f"path map maps {src!r} twice ({seen[src]!r} and {dst!r})")
+        if src not in seen:
+            seen[src] = dst
+            pairs.append((src, dst))
     pairs.sort(key=lambda p: len(p[0]), reverse=True)
     return pairs
 
@@ -525,6 +553,8 @@ class Syncer:
             self.settings.get("qbtUsername"),
             self.settings.get("qbtPassword"),
         )
+        if self.pairs:
+            log_info("path map: " + ", ".join(f"{s} -> {d}" for s, d in self.pairs))
         torrents = qbt.torrents()
         self.torrents = {t["hash"]: t for t in torrents}
         cache = load_cache(self.cache_path)
