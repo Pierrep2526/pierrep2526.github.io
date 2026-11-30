@@ -1,0 +1,70 @@
+name: stash-qbt
+description: Tag scenes with tracker, category and tags from qBittorrent, and add the torrent's comment URL.
+version: 0.1.0
+exec:
+  - python3
+  - "{pluginDir}/stash_qbt.py"
+interface: raw
+
+settings:
+  qbtUrl:
+    displayName: qBittorrent Web UI URL
+    description: "Base URL of the qBittorrent Web UI, as reachable from Stash (e.g. http://qbittorrent:8080)"
+    type: STRING
+  qbtUsername:
+    displayName: qBittorrent username
+    description: Leave empty if qBittorrent bypasses auth for Stash's address
+    type: STRING
+  qbtPassword:
+    displayName: qBittorrent password
+    type: STRING
+  pathMap:
+    displayName: Path map (qBittorrent -> Stash)
+    description: "Where qBittorrent's folders appear in Stash, e.g. /downloads -> /data/torrents, /mnt/seed -> /media/seed. Leave empty if both see the same paths."
+    type: STRING
+  tagPrefix:
+    displayName: Tag prefix
+    description: "Optional prefix for generated tag names, e.g. 'qbt:'"
+    type: STRING
+  createParentTags:
+    displayName: Group under parent tags
+    description: Put generated tags under the parent tags 'Tracker', 'qBittorrent Category' and 'qBittorrent Tag'
+    type: BOOLEAN
+  disableTrackerTags:
+    displayName: Disable tracker tags
+    type: BOOLEAN
+  disableCategoryTags:
+    displayName: Disable category tags
+    type: BOOLEAN
+  disableQbtTags:
+    displayName: Disable qBittorrent tag tags
+    type: BOOLEAN
+  disableUrls:
+    displayName: Disable comment URLs
+    type: BOOLEAN
+  disableFallbackMatch:
+    displayName: Disable filename+size fallback matching
+    description: Only match scenes whose remapped path equals the torrent file path
+    type: BOOLEAN
+
+tasks:
+  - name: Sync all scenes
+    description: Match every scene to a qBittorrent torrent and add tags/URLs
+    defaultArgs:
+      mode: sync
+  - name: Sync all scenes (dry run)
+    description: Log what would change without writing anything
+    defaultArgs:
+      mode: dryrun
+  - name: Clear torrent cache
+    description: Forget cached torrent file lists, trackers and comments
+    defaultArgs:
+      mode: clearcache
+
+hooks:
+  - name: Tag new scenes from qBittorrent
+    description: Runs when a scan creates a new scene
+    triggeredBy:
+      - Scene.Create.Post
+    defaultArgs:
+      mode: hook
