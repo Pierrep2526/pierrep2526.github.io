@@ -48,4 +48,7 @@ Torrents must still be loaded in qBittorrent. Torrents you have removed from the
 
 ```
 python3 -m unittest discover tests
+mypy --strict stash_qbt.py tests/
 ```
+
+The plugin needs Python 3.8 or newer at runtime.
