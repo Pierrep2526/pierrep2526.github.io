@@ -131,6 +131,11 @@ class IndexTests(unittest.TestCase):
     def test_fallback_ambiguous(self) -> None:
         self.assertEqual(self.index.match("/moved/dup.mp4", 50), (None, None))
 
+    def test_locate_gives_file_index_and_never_falls_back(self) -> None:
+        self.assertEqual(self.index.locate("/data/Pack/scene2.mp4"), ("h1", 1))
+        self.assertEqual(self.index.locate("/data/other/sub/dup.mp4"), ("h3", 0))
+        self.assertIsNone(self.index.locate("/moved/elsewhere/scene1.mp4"))
+
 
 class FakeStash(sq.StashClient):
     """In-memory StashClient: records writes instead of calling GraphQL."""
