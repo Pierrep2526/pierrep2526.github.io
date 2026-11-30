@@ -40,7 +40,7 @@ Put qBittorrent's folder on the left and the same folder as Stash sees it on the
 - When folders are nested, the longest match wins, so `/downloads/tv -> /tv` takes priority over `/downloads -> /data`.
 - Leave it empty if both programs see the same paths.
 
-Each sync logs the map it is using. If a dry run reports lots of unmatched scenes, check that map first.
+Each sync logs the map it is using. If scenes only match by file name and size, the sync works out which path map would match them by path, and logs it as a warning. If nothing matches at all, it logs an example path from each side so you can compare them.
 
 ## Usage
 

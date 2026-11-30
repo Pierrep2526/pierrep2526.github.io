@@ -1,6 +1,6 @@
 name: stash-qbt
 description: Tag scenes with tracker, category and tags from qBittorrent, and add the torrent's comment URL.
-version: 0.1.0
+version: 0.2.0
 exec:
   - python3
   - "{pluginDir}/stash_qbt.py"

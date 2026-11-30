@@ -98,6 +98,18 @@ class ClassifyTests(unittest.TestCase):
         self.assertFalse(mh.classify_samples([sample(0, rc=1, msg="boom")]).ok)
 
 
+class LogTextTests(unittest.TestCase):
+    def test_clean_ffmpeg(self) -> None:
+        self.assertEqual(mh.clean_ffmpeg("[h264 @ 0x55fb282a6c00] Invalid NAL unit size"), "[h264] Invalid NAL unit size")
+        self.assertEqual(mh.clean_ffmpeg("[in#0/matroska,webm @ 0x5641] File ended prematurely"),
+                         "[in#0/matroska,webm] File ended prematurely")
+        self.assertEqual(mh.clean_ffmpeg("no frames decoded"), "no frames decoded")
+
+    def test_reason_summary(self) -> None:
+        self.assertEqual(mh.reason_summary({"truncated": 2, "unreadable": 5, "decode errors": 2}),
+                         "5 unreadable, 2 decode errors, 2 truncated")
+
+
 class CacheResultTests(unittest.TestCase):
     def test_cached_result_invalidated_on_change(self) -> None:
         cache: mh.HealthCache = {"7": {"size": 10, "mod_time": "t1", "ok": False, "reasons": ["x"], "detail": ""}}

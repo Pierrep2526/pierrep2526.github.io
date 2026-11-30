@@ -45,6 +45,7 @@ class Torrent(TypedDict, total=False):
     save_path: str
     category: str
     tags: str
+    state: str
 
 
 class Tracker(TypedDict, total=False):
@@ -112,8 +113,79 @@ def log_error(msg: str) -> None:
     _log("e", msg)
 
 
+_last_progress: List[float] = [-1.0, 0.0]  # last value sent, when
+
+
 def log_progress(fraction: float) -> None:
-    _log("p", f"{max(0.0, min(1.0, fraction)):.4f}")
+    """Update Stash's progress bar. Throttled to ~1% steps (or one update per 2s) so
+    tasks over thousands of items don't flood Stash with progress lines."""
+    f = max(0.0, min(1.0, fraction))
+    last, when = _last_progress
+    now = time.time()
+    if f == last or (f < 1.0 and abs(f - last) < 0.01 and now - when < 2.0):
+        return
+    _last_progress[0], _last_progress[1] = f, now
+    _log("p", f"{f:.3f}")
+
+
+def fmt_bytes(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"  # unreachable; keeps mypy happy
+
+
+def fmt_duration(seconds: float) -> str:
+    s = int(round(seconds))
+    if s < 60:
+        return f"{s}s"
+    m, s = divmod(s, 60)
+    if m < 60:
+        return f"{m}m {s:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h {m:02d}m"
+
+
+def short_path(path: str, parts: int = 2) -> str:
+    """Last `parts` components of a path, for readable log lines."""
+    p = path.replace("\\", "/").rstrip("/").split("/")
+    return "/".join(p[-parts:]) if len(p) > parts else path
+
+
+class ProgressLog:
+    """Drives Stash's progress bar on every step and logs a status line every `interval` seconds."""
+
+    def __init__(self, label: str, total: int, interval: float = 30.0,
+                 span: Tuple[float, float] = (0.0, 1.0)) -> None:
+        self.label = label
+        self.total = max(total, 0)
+        self.interval = interval
+        self.span = span
+        self.done = 0
+        self.started = time.time()
+        self.last_log = self.started
+
+    @property
+    def elapsed(self) -> float:
+        return time.time() - self.started
+
+    def status(self) -> str:
+        pct = 100.0 * self.done / self.total if self.total else 100.0
+        rate = self.done / max(self.elapsed, 1e-6)
+        line = f"{self.label}: {self.done:,}/{self.total:,} ({pct:.0f}%), {rate:.1f}/s"
+        if 0 < self.done < self.total:
+            line += f", ~{fmt_duration((self.total - self.done) / rate)} left"
+        return line
+
+    def step(self, n: int = 1, extra: str = "") -> None:
+        self.done += n
+        lo, hi = self.span
+        log_progress(lo + (hi - lo) * (self.done / self.total if self.total else 1.0))
+        now = time.time()
+        if now - self.last_log >= self.interval and self.done < self.total:
+            self.last_log = now
+            log_info(self.status() + extra)
 
 
 # --------------------------------------------------------------------------- pure helpers
@@ -255,6 +327,27 @@ def derive_metadata(
     return tags, urls
 
 
+def suggest_path_map(pairs: List[Tuple[str, str]]) -> List[Tuple[str, str, int]]:
+    """From (qBittorrent path, Stash path) pairs of the same files, infer prefix mappings.
+
+    Strips the longest common trailing path components of each pair and counts the
+    remaining prefixes: ('/downloads/P/a.mp4', '/data/t/P/a.mp4') -> ('/downloads', '/data/t').
+    Returns (qbt prefix, stash prefix, file count), most common first.
+    """
+    counts: Dict[Tuple[str, str], int] = {}
+    for qp, sp in pairs:
+        q, st = norm_path(qp).split("/"), norm_path(sp).split("/")
+        n = 0
+        while n < min(len(q), len(st)) - 1 and q[-1 - n] == st[-1 - n]:
+            n += 1
+        if n == 0:
+            continue
+        key = ("/".join(q[:-n]) or "/", "/".join(st[:-n]) or "/")
+        if key[0] != key[1]:
+            counts[key] = counts.get(key, 0) + 1
+    return sorted(((a, b, c) for (a, b), c in counts.items()), key=lambda x: (-x[2], x[0]))
+
+
 class TorrentIndex:
     """Maps Stash-side file paths (and basename+size) to torrent hashes."""
 
@@ -263,6 +356,8 @@ class TorrentIndex:
         # Stash-side path -> (torrent hash, file index within the torrent)
         self.locations: Dict[str, Tuple[str, int]] = {}
         self.by_name_size: Dict[Tuple[str, int], Set[str]] = {}
+        # (basename, size) -> qBittorrent's own path (before the path map), for diagnostics
+        self.qbt_paths: Dict[Tuple[str, int], str] = {}
         for t in torrents:
             h = t["hash"]
             entry = cache.get(h)
@@ -275,6 +370,18 @@ class TorrentIndex:
                 self.locations[full] = (h, file_index)
                 key = (posixpath.basename(full), int(size))
                 self.by_name_size.setdefault(key, set()).add(h)
+                self.qbt_paths[key] = norm_path(save + "/" + name)
+
+    def qbt_path(self, path: str, size: Optional[int]) -> Optional[str]:
+        """qBittorrent's path for the file a filename+size fallback would match, if unique."""
+        if size is None:
+            return None
+        key = (posixpath.basename(norm_path(path)), int(size))
+        hs = self.by_name_size.get(key)
+        return self.qbt_paths.get(key) if hs and len(hs) == 1 else None
+
+    def example_path(self) -> Optional[str]:
+        return next(iter(self.by_path), None)
 
     def locate(self, path: str) -> Optional[Tuple[str, int]]:
         """Exact-path lookup returning (torrent hash, file index); no filename+size fallback."""
@@ -374,6 +481,19 @@ class QbtClient:
             data={"hashes": "|".join(hashes), "deleteFiles": "true" if delete_files else "false"},
         )
 
+    def recheck(self, hashes: List[str]) -> None:
+        """Verify the torrents' data; qBittorrent re-downloads pieces that fail."""
+        self._request("/api/v2/torrents/recheck", data={"hashes": "|".join(hashes)})
+
+    def start(self, hashes: List[str]) -> None:
+        """Start (resume) torrents. qBittorrent 5 calls this 'start', 4.x 'resume'."""
+        try:
+            self._request("/api/v2/torrents/start", data={"hashes": "|".join(hashes)})
+        except QbtError as e:
+            if "HTTP 404" not in str(e):
+                raise
+            self._request("/api/v2/torrents/resume", data={"hashes": "|".join(hashes)})
+
     def set_file_priority(self, h: str, file_ids: List[int], priority: int) -> None:
         """Set file priority by index; 0 means 'do not download'."""
         self._request(
@@ -422,28 +542,36 @@ def refresh_cache(
             del cache[h]
     missing = [t for t in torrents if t["hash"] not in cache]
     if missing:
-        log_info(f"fetching details for {len(missing)} uncached torrent(s)")
+        log_info(f"fetching details for {len(missing):,} new torrent(s); later runs reuse them")
+    progress = ProgressLog("fetching torrent details", len(missing), span=(0.0, 0.5 if show_progress else 0.0))
+    skipped = 0
     for i, t in enumerate(missing, 1):
         h = t["hash"]
         try:
             files = qbt.files(h)
             if not files:  # metadata not downloaded yet (magnet); retry next run
+                skipped += 1
+                progress.step()
                 continue
             props = qbt.properties(h)
             trackers = qbt.trackers(h)
         except QbtError as e:
-            log_warn(f"skipping torrent {t.get('name', h)}: {e}")
+            log_warn(f"skipping torrent '{t.get('name', h)}': {e}")
+            skipped += 1
+            progress.step()
             continue
         cache[h] = {
             "files": [(str(f["name"]), int(f["size"])) for f in files],
             "tracker": pick_tracker(trackers),
             "comment": props.get("comment") or "",
         }
+        progress.step()
         if i % 200 == 0:
             save_cache(cache_path, cache)
-            if show_progress:
-                log_progress(0.5 * i / len(missing))
     save_cache(cache_path, cache)
+    if missing:
+        log_info(f"fetched {len(missing) - skipped:,} torrent(s) in {fmt_duration(progress.elapsed)}"
+                 + (f"; {skipped} without metadata yet, retried next run" if skipped else ""))
 
 
 # --------------------------------------------------------------------------- Stash
@@ -596,6 +724,12 @@ class Syncer:
         self.tags = TagResolver(stash, bool(settings.get("createParentTags")), dry_run)
         self.plugin_dir = plugin_dir
         self.stats: Stats = {"scenes": 0, "matched_path": 0, "matched_fallback": 0, "updated": 0, "unmatched": 0}
+        self.single = False  # the scan hook handles one scene: log its outcome at info level
+        self.tags_added = 0
+        self.urls_added = 0
+        self.unmatched_examples: List[str] = []
+        self.fallback_pairs: List[Tuple[str, str]] = []  # (qBittorrent path, Stash path)
+        self.started = time.time()
 
     def load_torrents(self, show_progress: bool) -> None:
         lib = TorrentLibrary.load(self.settings, self.plugin_dir, show_progress)
@@ -612,10 +746,17 @@ class Syncer:
             if h and h not in hashes:
                 hashes.append(h)
                 how = how or m
+            if m == "fallback" and len(self.fallback_pairs) < 5000:
+                qp = self.index.qbt_path(f.get("path", ""), f.get("size"))
+                if qp:
+                    self.fallback_pairs.append((qp, f.get("path", "")))
         if not hashes:
             self.stats["unmatched"] += 1
             if files:
-                log_debug(f"scene {scene_id}: no torrent for {files[0].get('path')}")
+                path = files[0].get("path", "")
+                if len(self.unmatched_examples) < 5:
+                    self.unmatched_examples.append(path)
+                (log_info if self.single else log_debug)(f"scene {scene_id}: no torrent found for {path}")
             return
         self.stats["matched_path" if how == "path" else "matched_fallback"] += 1
 
@@ -642,28 +783,39 @@ class Syncer:
                     new_urls.append(u)
 
         added_urls = new_urls[len(existing_urls):]
+        names = ", ".join(f"'{self.torrents[h].get('name', h)}'" for h in hashes)
         if not new_tag_names and not added_urls:
+            (log_info if self.single else log_debug)(f"scene {scene_id}: already up to date ({names})")
             return
         self.stats["updated"] += 1
-        names = ", ".join(self.torrents[h].get("name", h) for h in hashes)
-        msg = f"scene {scene_id} [{names}] ({how}): +tags {new_tag_names} +urls {added_urls}"
+        self.tags_added += len(new_tag_names)
+        self.urls_added += len(added_urls)
+        via = "" if how == "path" else ", matched by name+size"
+        changes = ", ".join(filter(None, [
+            f"tags {', '.join(new_tag_names)}" if new_tag_names else "",
+            f"URL {', '.join(added_urls)}" if added_urls else "",
+        ]))
+        msg = f"scene {scene_id} from {names}{via}: + {changes}"
         if self.dry_run:
-            log_info("DRY RUN " + msg)
+            log_info("DRY RUN: " + msg)
             return
-        log_debug(msg)
+        (log_info if self.single else log_debug)(msg)
         self.stash.update_scene(scene_id, new_ids, new_urls)
 
     def sync_all(self) -> None:
         self.load_torrents(show_progress=True)
         per_page, page = 200, 1
+        progress: Optional[ProgressLog] = None
         while True:
             res = self.stash.find_scenes_page(page, per_page)
             total: int = res["count"]
             scenes: List[Scene] = res["scenes"]
+            if progress is None:
+                log_info(f"matching {total:,} scenes")
+                progress = ProgressLog("matching scenes", total, span=(0.5, 1.0))
             for s in scenes:
                 self.process_scene(s)
-            if total:
-                log_progress(0.5 + 0.5 * min(1.0, page * per_page / total))
+                progress.step(extra=f", {self.stats['updated']:,} to update")
             if page * per_page >= total or not scenes:
                 break
             page += 1
@@ -675,15 +827,42 @@ class Syncer:
             log_warn(f"scene {scene_id} not found")
             return
         self.load_torrents(show_progress=False)
+        self.single = True
         self.process_scene(scene)
 
     def report(self) -> None:
         s = self.stats
         verb = "would update" if self.dry_run else "updated"
         log_info(
-            f"done: {s['scenes']} scenes, {s['matched_path']} matched by path, "
-            f"{s['matched_fallback']} by filename+size, {s['unmatched']} unmatched, {verb} {s['updated']}"
+            f"done in {fmt_duration(time.time() - self.started)}: {s['scenes']:,} scenes, "
+            f"{s['matched_path']:,} matched by path, {s['matched_fallback']:,} by name+size, "
+            f"{s['unmatched']:,} without a torrent"
         )
+        log_info(f"{verb} {s['updated']:,} scene(s): +{self.tags_added:,} tag(s), +{self.urls_added:,} URL(s)")
+        if self.unmatched_examples:
+            examples = "; ".join(short_path(p, 3) for p in self.unmatched_examples)
+            log_info(f"scenes without a torrent, e.g.: {examples} (set the log level to Debug to list all)")
+        self.report_path_map()
+
+    def report_path_map(self) -> None:
+        """Help fix the path map: suggest one from name+size matches, or show what didn't line up."""
+        s = self.stats
+        current = ", ".join(f"{a} -> {b}" for a, b in self.pairs) or "(empty)"
+        suggestions = suggest_path_map(self.fallback_pairs)
+        if suggestions:
+            top = ", ".join(f"{a} -> {b}" for a, b, _ in suggestions[:3])
+            covered = sum(c for _, _, c in suggestions[:3])
+            log_warn(
+                f"{s['matched_fallback']:,} scene(s) only matched by file name and size. "
+                f"This path map would match {covered:,} of them by path: {top} (current: {current})"
+            )
+        elif s["matched_path"] == 0 and s["unmatched"] and self.unmatched_examples:
+            example = self.index.example_path()
+            log_warn(
+                "no scene matched a torrent by path; check the path map (current: " + current + "). "
+                + (f"A torrent file maps to {example}, " if example else "qBittorrent reported no files, ")
+                + f"while Stash has e.g. {self.unmatched_examples[0]}"
+            )
 
 
 def main() -> int:
