@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """media_health: find corrupt video files in Stash, tag them, and delete them on request.
 
-Deleting also cleans up qBittorrent through the stash_qbt plugin, which must be
-installed next to this one (the plugin source installs it as a dependency):
+Corrupt files that belong to a torrent can be rechecked in qBittorrent, which
+re-downloads bad pieces. Deleting also cleans up qBittorrent. Both go through the
+stash_qbt plugin, which must be installed next to this one (the plugin source
+installs it as a dependency):
 - a torrent whose only media files are being deleted is removed along with its data;
 - in a multi-file torrent (a pack), only the corrupt files are set to
   "do not download", and the rest keep seeding.
@@ -16,6 +18,7 @@ import concurrent.futures
 import json
 import os
 import posixpath
+import re
 import shutil
 import subprocess
 import sys
@@ -182,6 +185,11 @@ def classify_samples(samples: List[Sample]) -> CheckResult:
     truncated = all(dead(x) for x in after) if after else dead(s)
     reason = REASON_TRUNCATED if truncated else REASON_DECODE
     return CheckResult(False, [reason], f"at {s.at:.0f}s: {why}", True)
+
+
+def clean_ffmpeg(msg: str) -> str:
+    """Drop ffmpeg's memory addresses: '[h264 @ 0x55d0c0]' -> '[h264]'."""
+    return re.sub(r" @ 0x[0-9a-fA-F]+\]", "]", msg)
 
 
 def is_media(name: str) -> bool:
@@ -416,12 +424,55 @@ class Tags:
 
 # --------------------------------------------------------------------------- tasks
 
+STASH_QBT_DIR = os.path.join(HERE, "..", "stash_qbt")
+# qBittorrent states in which a torrent's data is about to change; don't delete those yet.
+BUSY_STATES = {"checkingUP", "checkingDL", "checkingResumeData", "downloading", "forcedDL",
+               "metaDL", "queuedDL", "allocating", "moving"}
+CHECKING_STATES = {"checkingUP", "checkingDL", "checkingResumeData"}
+STOPPED_STATES = {"pausedDL", "pausedUP", "stoppedDL", "stoppedUP"}
+ALL_REASONS = (REASON_UNREADABLE, REASON_NO_VIDEO, REASON_ZERO_DURATION, REASON_DECODE, REASON_TRUNCATED)
+
+
 def setting_int(settings: sq.Settings, key: str, default: int) -> int:
     try:
         v = int(settings.get(key) or 0)
     except (TypeError, ValueError):
         v = 0
     return v if v > 0 else default
+
+
+def reason_summary(counts: Dict[str, int]) -> str:
+    return ", ".join(f"{n:,} {r}" for r, n in sorted(counts.items(), key=lambda x: (-x[1], x[0])))
+
+
+class TorrentLookup(NamedTuple):
+    lib: Optional[sq.TorrentLibrary]
+    locations: Dict[str, Optional[Tuple[str, int]]]  # Stash file id -> (hash, file index)
+
+
+def lookup_torrents(stash: sq.StashClient, files: Dict[str, StashFile], without: str) -> TorrentLookup:
+    """Find the torrent file behind each Stash file (exact path matches only), via stash_qbt.
+
+    `without` completes the warning logged when stash-qbt isn't configured.
+    """
+    locations: Dict[str, Optional[Tuple[str, int]]] = {fid: None for fid in files}
+    qbt_settings = stash.plugin_settings(sq.PLUGIN_IDS)
+    if not qbt_settings.get("qbtUrl"):
+        log_warn(f"stash-qbt has no qBittorrent URL configured, so {without}")
+        return TorrentLookup(None, locations)
+    lib = sq.TorrentLibrary.load(qbt_settings, STASH_QBT_DIR)
+    by_name_only = 0
+    for fid, f in files.items():
+        path = str(f.get("path"))
+        loc = lib.index.locate(path)
+        locations[fid] = loc
+        if loc is None and lib.index.match(path, f.get("size"))[0]:
+            by_name_only += 1
+            log_debug(f"only a name+size match, torrent left alone: {path}")
+    if by_name_only:
+        log_warn(f"{by_name_only:,} file(s) match a torrent only by name and size, not by path; "
+                 "their torrents are left alone (stash-qbt's sync log suggests a path map)")
+    return TorrentLookup(lib, locations)
 
 
 def run_check(stash: sq.StashClient, conn: Dict[str, Any], settings: sq.Settings, plugin_dir: str,
@@ -435,6 +486,7 @@ def run_check(stash: sq.StashClient, conn: Dict[str, Any], settings: sq.Settings
     ffmpeg = find_tool("ffmpeg", general.get("ffmpegPath"), conn.get("Dir"))
     if not ffprobe or not ffmpeg:
         raise RuntimeError("ffmpeg/ffprobe not found (set their paths in Stash's System settings)")
+    log_debug(f"using ffprobe {ffprobe} and ffmpeg {ffmpeg}")
     checker = Checker(ffprobe, ffmpeg)
 
     cache_path = os.path.join(plugin_dir, CACHE_NAME)
@@ -442,77 +494,183 @@ def run_check(stash: sq.StashClient, conn: Dict[str, Any], settings: sq.Settings
     scenes = [s for s, _ in iter_scenes(stash)]
     todo: List[StashFile] = []
     changed: Set[str] = set()  # file ids that were checked before but changed since
+    n_files = 0
     for s in scenes:
         for f in s.get("files") or []:
+            n_files += 1
             fid = str(f.get("id"))
             if cached_result(cache, f) is None:
                 todo.append(f)
                 if fid in cache:
                     changed.add(fid)
     workers = setting_int(settings, "workers", DEFAULT_WORKERS)
-    log_info(f"{len(scenes)} scenes; checking {len(todo)} new or changed file(s) with {workers} worker(s)")
+    which = "all of them" if recheck_all else f"new or changed ({len(changed):,} changed)"
+    log_info(f"{len(scenes):,} scenes, {n_files:,} files; checking {len(todo):,} file(s), {which}, "
+             f"{workers} at a time")
 
-    started, done, bad, unfinished = time.time(), 0, 0, 0
+    progress = sq.ProgressLog("checking files", len(todo), span=(0.0, 0.95))
+    bad, unfinished = 0, 0
+    reasons_found: Dict[str, int] = {}
+    newly_bad: Dict[str, StashFile] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(checker.check, str(f.get("path"))): f for f in todo}
         for fut in concurrent.futures.as_completed(futures):
             f = futures[fut]
+            path = str(f.get("path"))
             res = fut.result()
-            done += 1
             if not res.definitive:
                 unfinished += 1
-                log_warn(f"could not check {f.get('path')}: {res.detail}")
+                log_warn(f"could not check {sq.short_path(path, 3)}: {clean_ffmpeg(res.detail)} (retried next run)")
             else:
                 cache[str(f.get("id"))] = {
                     "size": int(f.get("size") or 0), "mod_time": str(f.get("mod_time") or ""),
                     "ok": res.ok, "reasons": res.reasons, "detail": res.detail,
                 }
-                if not res.ok:
+                if res.ok:
+                    log_debug(f"ok: {path}")
+                else:
                     bad += 1
-                    log_info(f"corrupt ({', '.join(res.reasons)}): {f.get('path')}: {res.detail}")
-            if done % 50 == 0:
+                    newly_bad[str(f.get("id"))] = f
+                    for r in res.reasons:
+                        reasons_found[r] = reasons_found.get(r, 0) + 1
+                    log_info(f"corrupt ({', '.join(res.reasons)}): {sq.short_path(path, 3)}: {clean_ffmpeg(res.detail)}")
+                    log_debug(f"full path: {path}")
+            progress.step(extra=f", {bad:,} corrupt")
+            if progress.done % 50 == 0:
                 save_cache(cache_path, cache)
-                rate = done / max(time.time() - started, 1e-6)
-                log_info(f"checked {done}/{len(todo)} ({rate:.1f} files/s), {bad} corrupt so far")
-            log_progress(0.95 * done / max(len(todo), 1))
     save_cache(cache_path, cache)
 
     tags = Tags(stash, settings.get("corruptTag") or DEFAULT_CORRUPT_TAG, dry_run=False)
     use_reasons = not settings.get("disableReasonTags")
     add: Dict[str, List[str]] = {}  # tag name -> scene ids
     clear: List[str] = []
+    corrupt_scenes = 0
     for s in scenes:
         have = {t["name"] for t in s.get("tags") or []}
         results = [cached_result(cache, f) for f in s.get("files") or []]
         reasons = sorted({r for res in results if res and not res["ok"] for r in res["reasons"]})
         if reasons:
+            corrupt_scenes += 1
             wanted = [tags.corrupt_tag] + ([tags.reason_tag(r) for r in reasons] if use_reasons else [])
             for name in wanted:
                 if name not in have:
                     add.setdefault(name, []).append(s["id"])
         elif (results and all(r and r["ok"] for r in results) and tags.corrupt_tag in have
               and any(str(f.get("id")) in changed for f in s.get("files") or [])):
-            clear.append(s["id"])  # file was replaced and is healthy now
+            clear.append(s["id"])  # file was replaced or repaired and is healthy now
+            log_info(f"scene {s['id']} '{scene_label(s)}' is healthy now; removing its '{tags.corrupt_tag}' tags")
 
     for name, ids in sorted(add.items()):
         tid = tags.get(name)
         if tid:
             bulk_tags(stash, ids, [tid], "ADD")
     if clear:
-        ids_to_clear = [tid for tid in (tags.get(n, create=False) for n in
-                        [tags.corrupt_tag] + [tags.reason_tag(r) for r in
-                         (REASON_UNREADABLE, REASON_NO_VIDEO, REASON_ZERO_DURATION, REASON_DECODE, REASON_TRUNCATED)])
-                        if tid]
+        names = [tags.corrupt_tag] + [tags.reason_tag(r) for r in ALL_REASONS]
+        ids_to_clear = [tid for tid in (tags.get(n, create=False) for n in names) if tid]
         bulk_tags(stash, clear, ids_to_clear, "REMOVE")
-    tagged = len(add.get(tags.corrupt_tag, []))
-    log_progress(1.0)
-    log_info(
-        f"done: checked {done} file(s), {bad} corrupt, {unfinished} could not be checked; "
-        f"tagged {tagged} more scene(s) '{tags.corrupt_tag}', cleared {len(clear)}"
-    )
+    sq.log_progress(1.0)
+
+    found = f"{bad:,} corrupt" + (f" ({reason_summary(reasons_found)})" if bad else "")
+    log_info(f"done in {sq.fmt_duration(progress.elapsed)}: checked {progress.done:,} file(s): "
+             f"{progress.done - bad - unfinished:,} ok, {found}"
+             + (f", {unfinished:,} could not be checked" if unfinished else ""))
+    newly_tagged = len(add.get(tags.corrupt_tag, []))
+    log_info(f"{corrupt_scenes:,} scene(s) have a corrupt file ({newly_tagged:,} newly tagged '{tags.corrupt_tag}')"
+             + (f"; {len(clear):,} repaired scene(s) untagged" if clear else ""))
+
+    if newly_bad and settings.get("recheckCorrupt"):
+        log_info("'Recheck in qBittorrent automatically' is on; asking qBittorrent to recheck the new finds")
+        recheck_files(stash, settings, newly_bad)
+    elif corrupt_scenes:
+        log_info(f"next: review them in Stash (filter scenes by the '{tags.corrupt_tag}' tag). To try a repair, run "
+                 "'Recheck corrupt torrents in qBittorrent'; to remove them, run 'Delete corrupt scenes (dry run)'")
+
+
+def corrupt_files_of_tagged_scenes(stash: sq.StashClient, corrupt_tag: str, cache: HealthCache
+                                   ) -> Tuple[List[StashScene], Dict[str, StashFile]]:
+    """Scenes with the corrupt tag, and their files that are corrupt (all files when unknown)."""
+    tag_id = stash.find_tag_id(corrupt_tag)
+    scenes = [s for s, _ in iter_scenes(stash, tag_id)] if tag_id else []
+    files: Dict[str, StashFile] = {}
+    for s in scenes:
+        fs = s.get("files") or []
+        results = [cached_result(cache, f) for f in fs]
+        bad = [f for f, r in zip(fs, results) if r and not r["ok"]]
+        for f in bad or fs:
+            files[str(f.get("id"))] = f
+    return scenes, files
+
+
+def run_recheck(stash: sq.StashClient, settings: sq.Settings, plugin_dir: str) -> None:
+    corrupt_tag = settings.get("corruptTag") or DEFAULT_CORRUPT_TAG
+    scenes, files = corrupt_files_of_tagged_scenes(stash, corrupt_tag, load_cache(os.path.join(plugin_dir, CACHE_NAME)))
+    if not scenes:
+        log_info(f"no scenes are tagged '{corrupt_tag}'; nothing to recheck")
+        return
+    log_info(f"{len(scenes):,} scene(s) tagged '{corrupt_tag}' with {len(files):,} corrupt file(s)")
+    recheck_files(stash, settings, files)
+
+
+def recheck_files(stash: sq.StashClient, settings: sq.Settings, files: Dict[str, StashFile]) -> None:
+    """Ask qBittorrent to recheck the torrents behind these files, starting stopped ones."""
+    lookup = lookup_torrents(stash, files, without="nothing can be rechecked")
+    lib = lookup.lib
+    if lib is None:
+        return
+    corrupt_tag = settings.get("corruptTag") or DEFAULT_CORRUPT_TAG
+    by_hash: Dict[str, List[Tuple[int, str]]] = {}
+    no_torrent = 0
+    for fid, f in files.items():
+        loc = lookup.locations.get(fid)
+        if loc is None:
+            no_torrent += 1
+            log_debug(f"not in a torrent: {f.get('path')}")
+            continue
+        by_hash.setdefault(loc[0], []).append((loc[1], str(f.get("path"))))
+
+    to_check: List[str] = []
+    to_start: List[str] = []
+    for h, entries in sorted(by_hash.items(), key=lambda x: str(lib.torrents.get(x[0], {}).get("name", x[0]))):
+        t = lib.torrents.get(h, {})
+        name, state = str(t.get("name", h)), str(t.get("state", ""))
+        if state in CHECKING_STATES:
+            log_info(f"'{name}' is already being checked; leaving it")
+            continue
+        try:
+            prio = {int(f.get("index", i)): int(f.get("priority", 1)) for i, f in enumerate(lib.qbt.files(h))}
+        except sq.QbtError as e:
+            log_warn(f"could not read files of '{name}': {e}")
+            continue
+        wanted = [(i, p) for i, p in entries if prio.get(i, 1) > 0]
+        for i, p in entries:
+            if prio.get(i, 1) <= 0:
+                log_info(f"{sq.short_path(p, 3)} is set to 'do not download' in '{name}'; a recheck won't restore it")
+        if not wanted:
+            continue
+        to_check.append(h)
+        starting = state in STOPPED_STATES
+        if starting:
+            to_start.append(h)
+        names = ", ".join(sq.short_path(p) for _, p in wanted)
+        log_info(f"rechecking '{name}' ({len(wanted)} corrupt file(s): {names})"
+                 + ("; it was stopped, so it will be started to download what's missing" if starting else ""))
+
+    if to_check:
+        lib.qbt.recheck(to_check)
+    if to_start:
+        lib.qbt.start(to_start)
+    log_info(f"asked qBittorrent to recheck {len(to_check):,} torrent(s)"
+             + (f" and start {len(to_start):,}" if to_start else "")
+             + (f"; {no_torrent:,} corrupt file(s) are not in a torrent" if no_torrent else ""))
+    if to_check:
+        log_info("qBittorrent re-downloads any piece that fails the check, as long as the torrent still has peers. "
+                 "When the downloads finish, scan the library in Stash and run 'Check new and changed files': "
+                 f"repaired scenes lose the '{corrupt_tag}' tag. A file that still fails was broken in the "
+                 "release itself; delete it")
 
 
 def run_delete(stash: sq.StashClient, settings: sq.Settings, plugin_dir: str, dry_run: bool) -> None:
+    started = time.time()
     corrupt_tag = settings.get("corruptTag") or DEFAULT_CORRUPT_TAG
     tag_id = stash.find_tag_id(corrupt_tag)
     if not tag_id:
@@ -527,62 +685,83 @@ def run_delete(stash: sq.StashClient, settings: sq.Settings, plugin_dir: str, dr
         results = [cached_result(cache, f) for f in files]
         known = [r for r in results if r]
         if known and any(r["ok"] for r in known) and any(not r["ok"] for r in known):
-            log_warn(f"skipping scene {s['id']} ({scene_label(s)}): it has both healthy and corrupt files; "
+            log_warn(f"skipping scene {s['id']} '{scene_label(s)}': it has both healthy and corrupt files; "
                      "delete the corrupt file by hand")
             continue
         for f in files:
             files_by_id[str(f.get("id"))] = f
         targets.append(Target(s["id"], scene_label(s), [str(f.get("id")) for f in files]))
 
-    max_deletes = setting_int(settings, "maxDeletes", DEFAULT_MAX_DELETES)
     if not targets:
         log_info(f"no scenes tagged '{corrupt_tag}'")
         return
+    max_deletes = setting_int(settings, "maxDeletes", DEFAULT_MAX_DELETES)
+    log_info(f"{len(targets):,} scene(s) tagged '{corrupt_tag}'")
     if len(targets) > max_deletes:
-        msg = (f"{len(targets)} scenes are tagged '{corrupt_tag}', more than the limit of {max_deletes} per run "
-               "(setting 'Max deletes per run')")
+        msg = (f"that is more than the limit of {max_deletes:,} per run (setting 'Max deletes per run'); "
+               "raise the limit or remove the tag from some scenes")
         if not dry_run:
-            log_error(msg + "; nothing deleted")
+            log_error(msg + ". Nothing was deleted")
             return
-        log_warn(msg + "; a real run would refuse")
+        log_warn(msg + ". A real run would refuse")
 
-    locations: Dict[str, Optional[Tuple[str, int]]] = {fid: None for fid in files_by_id}
     live_files: Dict[str, List[Dict[str, Any]]] = {}
     names: Dict[str, str] = {}
-    lib: Optional[sq.TorrentLibrary] = None
-    qbt_settings = stash.plugin_settings(sq.PLUGIN_IDS)
+    lookup = TorrentLookup(None, {fid: None for fid in files_by_id})
     if settings.get("disableTorrentCleanup"):
-        log_info("torrent cleanup is disabled; only deleting in Stash")
-    elif not qbt_settings.get("qbtUrl"):
-        log_warn("stash-qbt is not configured; only deleting in Stash")
+        log_info("qBittorrent cleanup is disabled; only deleting in Stash")
     else:
-        lib = sq.TorrentLibrary.load(qbt_settings, os.path.join(HERE, "..", "stash_qbt"))
-        for fid, f in files_by_id.items():
-            loc = lib.index.locate(str(f.get("path")))
-            locations[fid] = loc
-            if loc is None and lib.index.match(str(f.get("path")), f.get("size"))[0]:
-                log_warn(f"{f.get('path')} only matches a torrent by name and size, not by path; "
-                         "leaving that torrent alone")
-        for h in sorted({loc[0] for loc in locations.values() if loc}):
+        lookup = lookup_torrents(stash, files_by_id, without="only deleting in Stash")
+    lib = lookup.lib
+    if lib is not None:
+        busy: Dict[str, str] = {}
+        for h in sorted({loc[0] for loc in lookup.locations.values() if loc}):
+            info = lib.torrents.get(h, {})
+            names[h] = str(info.get("name", h))
+            if str(info.get("state", "")) in BUSY_STATES:
+                busy[h] = str(info.get("state"))
+                continue
             try:
                 live_files[h] = lib.qbt.files(h)
-                names[h] = str(lib.torrents.get(h, {}).get("name", h))
             except sq.QbtError as e:
-                log_warn(f"could not read files of torrent {h}: {e}")
+                log_warn(f"could not read files of torrent '{names[h]}': {e}")
+        if busy:
+            kept: List[Target] = []
+            for tg in targets:
+                hs = {loc[0] for fid in tg.file_ids for loc in [lookup.locations.get(fid)] if loc}
+                if hs & busy.keys():
+                    h = sorted(hs & busy.keys())[0]
+                    log_info(f"skipping scene {tg.scene_id} '{tg.label}': its torrent '{names[h]}' is {busy[h]} "
+                             "(being rechecked or downloading); run the delete again when it's done")
+                else:
+                    kept.append(tg)
+            targets = kept
 
-    plan = plan_deletion(targets, locations, live_files, names)
+    plan = plan_deletion(targets, lookup.locations, live_files, names)
+    size_of = {fid: int(f.get("size") or 0) for fid, f in files_by_id.items()}
+    target_files = {t.scene_id: t.file_ids for t in targets}
+    freed = sum(size_of[fid] for t in targets for fid in t.file_ids)
     prefix = "DRY RUN: would " if dry_run else ""
     for ta in plan.torrents:
+        tfiles = live_files.get(ta.hash, [])
         if ta.remove:
-            log_info(f"{prefix}remove torrent '{ta.name}' and its data")
+            extra = [f for i, f in enumerate(tfiles) if int(f.get("index", i)) not in ta.file_indexes]
+            freed += sum(int(f.get("size") or 0) for f in extra)
+            total = sum(int(f.get("size") or 0) for f in tfiles)
+            log_info(f"{prefix}remove torrent '{ta.name}' and its data ({len(tfiles)} file(s), {sq.fmt_bytes(total)})")
         else:
-            log_info(f"{prefix}skip {len(ta.file_indexes)} file(s) in torrent '{ta.name}': {', '.join(ta.file_names)}")
+            log_info(f"{prefix}skip {len(ta.file_indexes)} file(s) in torrent '{ta.name}' (set 'do not download'): "
+                     + ", ".join(sq.short_path(n) for n in ta.file_names))
     for sa in plan.scenes:
-        how = "and its file(s)" if sa.delete_file else "(qBittorrent removes the data)"
-        log_info(f"{prefix}delete scene {sa.scene_id} '{sa.label}' {how}")
+        size = sq.fmt_bytes(sum(size_of[fid] for fid in target_files[sa.scene_id]))
+        how = "and its file" if sa.delete_file else "(qBittorrent deletes the file)"
+        log_info(f"{prefix}delete scene {sa.scene_id} '{sa.label}' {how}, {size}")
+    n_remove = sum(t.remove for t in plan.torrents)
+    n_skip = len(plan.torrents) - n_remove
+    totals = (f"{len(plan.scenes):,} scene(s), {n_remove:,} torrent(s) removed, files skipped in {n_skip:,} "
+              f"torrent(s), about {sq.fmt_bytes(freed)} freed")
     if dry_run:
-        log_info(f"DRY RUN: {len(plan.scenes)} scene(s), {sum(t.remove for t in plan.torrents)} torrent(s) to remove, "
-                 f"{sum(not t.remove for t in plan.torrents)} torrent(s) to skip files in")
+        log_info(f"DRY RUN summary: {totals}. Nothing was changed")
         return
 
     assert lib is not None or not plan.torrents
@@ -590,6 +769,7 @@ def run_delete(stash: sq.StashClient, settings: sq.Settings, plugin_dir: str, dr
     for ta in plan.torrents:
         if not ta.remove and lib:
             lib.qbt.set_file_priority(ta.hash, ta.file_indexes, 0)
+            log_debug(f"skipped file(s) {ta.file_indexes} in '{ta.name}'")
     # 2. Delete scenes in Stash.
     failed_hashes: Set[str] = set()
     deleted = 0
@@ -597,10 +777,11 @@ def run_delete(stash: sq.StashClient, settings: sq.Settings, plugin_dir: str, dr
         try:
             destroy_scene(stash, sa.scene_id, sa.delete_file)
             deleted += 1
+            log_debug(f"deleted scene {sa.scene_id}")
         except Exception as e:
             log_error(f"could not delete scene {sa.scene_id} '{sa.label}': {e}")
             failed_hashes.update(sa.hashes)
-        log_progress(0.9 * i / len(plan.scenes))
+        sq.log_progress(0.9 * i / len(plan.scenes))
     # 3. Remove whole torrents with their data.
     removed = [ta.hash for ta in plan.torrents if ta.remove and ta.hash not in failed_hashes]
     for ta in plan.torrents:
@@ -608,9 +789,11 @@ def run_delete(stash: sq.StashClient, settings: sq.Settings, plugin_dir: str, dr
             log_warn(f"kept torrent '{ta.name}' because deleting its scene failed")
     if removed and lib:
         lib.qbt.delete_torrents(removed, delete_files=True)
-    log_progress(1.0)
-    log_info(f"done: deleted {deleted}/{len(plan.scenes)} scene(s), removed {len(removed)} torrent(s), "
-             f"skipped files in {sum(not t.remove for t in plan.torrents)} torrent(s)")
+    sq.log_progress(1.0)
+    failed = len(plan.scenes) - deleted
+    log_info(f"done in {sq.fmt_duration(time.time() - started)}: deleted {deleted:,} scene(s), removed "
+             f"{len(removed):,} torrent(s), skipped files in {n_skip:,} torrent(s), about {sq.fmt_bytes(freed)} freed"
+             + (f"; {failed:,} scene(s) failed, see the errors above" if failed else ""))
 
 
 def main() -> int:
@@ -626,6 +809,7 @@ def main() -> int:
     modes: Dict[str, Callable[[], None]] = {
         "check": lambda: run_check(stash, conn, settings, plugin_dir, recheck_all=False),
         "recheck": lambda: run_check(stash, conn, settings, plugin_dir, recheck_all=True),
+        "recheckqbt": lambda: run_recheck(stash, settings, plugin_dir),
         "deletedry": lambda: run_delete(stash, settings, plugin_dir, dry_run=True),
         "delete": lambda: run_delete(stash, settings, plugin_dir, dry_run=False),
     }

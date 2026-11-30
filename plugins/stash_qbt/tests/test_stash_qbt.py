@@ -137,6 +137,62 @@ class IndexTests(unittest.TestCase):
         self.assertIsNone(self.index.locate("/moved/elsewhere/scene1.mp4"))
 
 
+class LogHelperTests(unittest.TestCase):
+    def test_fmt_bytes(self) -> None:
+        self.assertEqual(sq.fmt_bytes(512), "512 B")
+        self.assertEqual(sq.fmt_bytes(1536), "1.5 KB")
+        self.assertEqual(sq.fmt_bytes(3 * 1024**3), "3.0 GB")
+        self.assertEqual(sq.fmt_bytes(5 * 1024**5), "5120.0 TB")
+
+    def test_fmt_duration(self) -> None:
+        self.assertEqual(sq.fmt_duration(9.6), "10s")
+        self.assertEqual(sq.fmt_duration(125), "2m 05s")
+        self.assertEqual(sq.fmt_duration(3 * 3600 + 7 * 60), "3h 07m")
+
+    def test_short_path(self) -> None:
+        self.assertEqual(sq.short_path("/data/torrents/Pack/a.mp4"), "Pack/a.mp4")
+        self.assertEqual(sq.short_path("/data/torrents/Pack/a.mp4", 3), "torrents/Pack/a.mp4")
+        self.assertEqual(sq.short_path("a.mp4"), "a.mp4")
+
+    def test_progress_is_throttled(self) -> None:
+        import io
+        from unittest import mock
+
+        sq._last_progress[:] = [-1.0, 0.0]
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", buf):
+            for i in range(1001):
+                sq.log_progress(i / 1000)
+        lines = [ln for ln in buf.getvalue().splitlines() if ln.startswith("\x01p\x02")]
+        self.assertLessEqual(len(lines), 102)
+        self.assertEqual(lines[-1], "\x01p\x021.000")
+        self.assertNotIn("", buf.getvalue().split("\n")[:-1])  # no blank lines
+
+
+class SuggestPathMapTests(unittest.TestCase):
+    def test_suggests_prefix_pair(self) -> None:
+        pairs = [
+            ("/downloads/Pack/a.mp4", "/data/torrents/Pack/a.mp4"),
+            ("/downloads/b.mkv", "/data/torrents/b.mkv"),
+            ("/mnt/seed/x/c.mp4", "/media/seed/x/c.mp4"),
+        ]
+        self.assertEqual(
+            sq.suggest_path_map(pairs),
+            [("/downloads", "/data/torrents", 2), ("/mnt", "/media", 1)],
+        )
+
+    def test_ignores_identical_and_unrelated(self) -> None:
+        self.assertEqual(sq.suggest_path_map([("/a/x.mp4", "/a/x.mp4"), ("/a/x.mp4", "/b/y.mp4")]), [])
+
+    def test_index_qbt_path(self) -> None:
+        torrents: List[sq.Torrent] = [{"hash": "h1", "save_path": "/downloads"}]
+        cache: sq.Cache = {"h1": {"files": [("Pack/a.mp4", 10)], "tracker": None, "comment": ""}}
+        index = sq.TorrentIndex(torrents, cache, sq.parse_path_map("/downloads -> /data"))
+        self.assertEqual(index.qbt_path("/elsewhere/a.mp4", 10), "/downloads/Pack/a.mp4")
+        self.assertIsNone(index.qbt_path("/elsewhere/a.mp4", 11))
+        self.assertEqual(index.example_path(), "/data/Pack/a.mp4")
+
+
 class FakeStash(sq.StashClient):
     """In-memory StashClient: records writes instead of calling GraphQL."""
 
